@@ -1,6 +1,7 @@
 #ifndef SHELL_HPP
 #define SHELL_HPP
 
+#include "Builtins.hpp"
 #include "Executor.hpp"
 
 #include <string>
@@ -8,8 +9,8 @@
 /**
  * @brief Core interactive shell controller.
  *
- * Manages the Read-Eval-Print Loop (REPL), terminal banner, prompt display,
- * command parsing, and process execution.
+ * Manages the Read-Eval-Print Loop (REPL), terminal banner, dynamic prompt,
+ * command parsing, built-in execution, and child process execution.
  */
 class Shell {
 public:
@@ -22,17 +23,17 @@ public:
 
     /**
      * @brief Starts the interactive shell loop.
-     * @return Exit status code of the last executed command (or 0 on normal exit).
+     * @return Exit status code of the last executed command (or explicit exit code).
      */
     int run();
 
 private:
-    bool running_;
-    std::string prompt_;
     Executor executor_;
+    BuiltinContext builtinContext_;
 
     void printBanner() const;
     void printPrompt() const;
+    std::string buildPrompt() const;
     void checkBackgroundProcesses() const;
     bool readLine(std::string& outLine) const;
     void processLine(const std::string& line);

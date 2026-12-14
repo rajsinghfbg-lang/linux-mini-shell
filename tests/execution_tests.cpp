@@ -1,12 +1,26 @@
+#include "Builtins.hpp"
 #include "Executor.hpp"
 #include "Parser.hpp"
 
 #include <cassert>
-#include <iostream>
-#include <thread>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
 
 namespace {
+
+std::string readWholeFile(const std::string& path) {
+    std::ifstream in(path);
+    assert(in.is_open());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
 
 void testForegroundSuccess() {
     Executor exec;
@@ -51,7 +65,6 @@ void testBackgroundExecutionAndReaping() {
     assert(res.isBackground);
     assert(res.pid > 0);
 
-    // Wait slightly longer than 0.1s so the child exits and becomes reapable.
     bool reapedTarget = false;
     for (int attempt = 0; attempt < 20 && !reapedTarget; ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -67,6 +80,191 @@ void testBackgroundExecutionAndReaping() {
     assert(reapedTarget);
 }
 
+void testBuiltinCdAndPwd() {
+    const std::string originalDir = Builtins::currentWorkingDirectory();
+    assert(!originalDir.empty());
+
+    BuiltinContext ctx;
+    assert(Builtins::isBuiltin("cd"));
+    assert(Builtins::isBuiltin("pwd"));
+    assert(Builtins::isBuiltin("echo"));
+    assert(Builtins::isBuiltin("help"));
+    assert(Builtins::isBuiltin("exit"));
+    assert(Builtins::isBuiltin("clear"));
+    assert(Builtins::isBuiltin("history"));
+    assert(!Builtins::isBuiltin("ls"));
+
+    const ParseResult cdTmp = Parser::parse("cd /tmp");
+    assert(cdTmp.success);
+    assert(Builtins::execute(cdTmp.pipeline.commands[0], ctx) == 0);
+    assert(Builtins::currentWorkingDirectory() == "/tmp");
+    assert(ctx.previousDir == originalDir);
+
+    const ParseResult cdPrev = Parser::parse("cd -");
+    assert(cdPrev.success);
+    assert(Builtins::execute(cdPrev.pipeline.commands[0], ctx) == 0);
+    assert(Builtins::currentWorkingDirectory() == originalDir);
+
+    const ParseResult cdBad = Parser::parse("cd /nonexistent_dir_xyz_999");
+    assert(Builtins::execute(cdBad.pipeline.commands[0], ctx) == 1);
+    assert(Builtins::currentWorkingDirectory() == originalDir);
+}
+
+void testBuiltinExitAndHistory() {
+    BuiltinContext ctx;
+    ctx.history.push_back("pwd");
+    ctx.history.push_back("ls -l");
+
+    const ParseResult hist = Parser::parse("history");
+    assert(Builtins::execute(hist.pipeline.commands[0], ctx) == 0);
+
+    const ParseResult histClear = Parser::parse("history clear");
+    assert(Builtins::execute(histClear.pipeline.commands[0], ctx) == 0);
+    assert(ctx.history.empty());
+
+    const ParseResult exitCmd = Parser::parse("exit 42");
+    assert(Builtins::execute(exitCmd.pipeline.commands[0], ctx) == 42);
+    assert(ctx.shouldExit);
+}
+
+void testRedirections() {
+    const std::string outFile = "/tmp/mini_shell_test_out.txt";
+    const std::string errFile = "/tmp/mini_shell_test_err.txt";
+    std::remove(outFile.c_str());
+    std::remove(errFile.c_str());
+
+    Executor exec;
+
+    // 1. Output redirection > (truncate)
+    {
+        const ParseResult p = Parser::parse("/bin/echo first_line > " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus == 0);
+        assert(readWholeFile(outFile) == "first_line\n");
+    }
+
+    // 2. Output append >>
+    {
+        const ParseResult p = Parser::parse("/bin/echo second_line >> " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus == 0);
+        assert(readWholeFile(outFile) == "first_line\nsecond_line\n");
+    }
+
+    // 3. Truncate again with >
+    {
+        const ParseResult p = Parser::parse("/bin/echo overwritten > " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus == 0);
+        assert(readWholeFile(outFile) == "overwritten\n");
+    }
+
+    // 4. Input redirection <
+    {
+        const std::string copyFile = "/tmp/mini_shell_test_copy.txt";
+        std::remove(copyFile.c_str());
+        const ParseResult p = Parser::parse("cat < " + outFile + " > " + copyFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus == 0);
+        assert(readWholeFile(copyFile) == "overwritten\n");
+        std::remove(copyFile.c_str());
+    }
+
+    // 5. Error redirection 2>
+    {
+        const ParseResult p = Parser::parse("ls /nonexistent_mini_shell_path_xyz 2> " + errFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus != 0);
+        const std::string errText = readWholeFile(errFile);
+        assert(!errText.empty());
+    }
+
+    // 6. Missing input file fails cleanly in child
+    {
+        const ParseResult p = Parser::parse("cat < /tmp/mini_shell_missing_input_xyz.txt");
+        assert(p.success);
+        const ExecutionResult res = exec.executeSingle(p.pipeline.commands[0], false);
+        assert(res.exitStatus == 1);
+    }
+
+    // 7. Builtin with redirection restores parent stdout cleanly
+    {
+        BuiltinContext ctx;
+        const ParseResult p = Parser::parse("echo builtin_redirect > " + outFile);
+        assert(p.success);
+        assert(exec.executeBuiltin(p.pipeline.commands[0], ctx) == 0);
+        assert(readWholeFile(outFile) == "builtin_redirect\n");
+    }
+
+    std::remove(outFile.c_str());
+    std::remove(errFile.c_str());
+}
+
+void testPipelines() {
+    Executor exec;
+    BuiltinContext ctx;
+    const std::string inFile = "/tmp/mini_shell_pipe_in.txt";
+    const std::string outFile = "/tmp/mini_shell_pipe_out.txt";
+    std::remove(inFile.c_str());
+    std::remove(outFile.c_str());
+
+    {
+        std::ofstream out(inFile);
+        out << "alpha.cpp\nbeta.txt\ngamma.cpp\ndelta.md\n";
+    }
+
+    // 1. Two-stage pipeline with input/output redirection
+    {
+        const ParseResult p = Parser::parse("cat < " + inFile + " | grep cpp > " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        assert(res.launched);
+        assert(res.pids.size() == 2);
+        assert(res.exitStatus == 0);
+        assert(readWholeFile(outFile) == "alpha.cpp\ngamma.cpp\n");
+    }
+
+    // 2. Three-stage pipeline: cat | grep cpp | wc -l
+    {
+        const ParseResult p = Parser::parse("cat " + inFile + " | grep cpp | wc -l > " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        assert(res.launched);
+        assert(res.pids.size() == 3);
+        assert(res.exitStatus == 0);
+        // Trim whitespace around wc -l output
+        const std::string result = readWholeFile(outFile);
+        assert(result.find('2') != std::string::npos);
+    }
+
+    // 3. Built-in inside a pipeline (echo | wc -c)
+    {
+        const ParseResult p = Parser::parse("echo hello | wc -c > " + outFile);
+        assert(p.success);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        assert(res.launched);
+        assert(res.exitStatus == 0);
+        const std::string result = readWholeFile(outFile);
+        assert(result.find('6') != std::string::npos); // "hello\n" = 6 bytes
+    }
+
+    // 4. Last stage determines pipeline exit status
+    {
+        const ParseResult p = Parser::parse("echo something | grep no_match_xyz_123");
+        assert(p.success);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        assert(res.exitStatus == 1);
+    }
+
+    std::remove(inFile.c_str());
+    std::remove(outFile.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -74,7 +272,11 @@ int main() {
     testForegroundFailureExitCode();
     testInvalidCommand();
     testBackgroundExecutionAndReaping();
+    testBuiltinCdAndPwd();
+    testBuiltinExitAndHistory();
+    testRedirections();
+    testPipelines();
 
-    std::cout << "All execution tests passed!\n";
+    std::cout << "All execution, builtin, redirection, and pipeline tests passed!\n";
     return 0;
 }

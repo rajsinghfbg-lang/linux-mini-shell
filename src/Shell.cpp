@@ -1,18 +1,22 @@
 #include "Shell.hpp"
 #include "Parser.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <unistd.h>
 
-Shell::Shell()
-    : running_(true),
-      prompt_("mini-shell@linux:~$ ") {}
+Shell::Shell() {
+    const char* oldPwd = std::getenv("OLDPWD");
+    if (oldPwd != nullptr) {
+        builtinContext_.previousDir = oldPwd;
+    }
+}
 
 int Shell::run() {
     printBanner();
 
     std::string rawLine;
-    while (running_) {
+    while (!builtinContext_.shouldExit) {
         checkBackgroundProcesses();
         printPrompt();
 
@@ -25,7 +29,7 @@ int Shell::run() {
         processLine(rawLine);
     }
 
-    return executor_.lastExitStatus();
+    return builtinContext_.lastExitStatus;
 }
 
 void Shell::printBanner() const {
@@ -33,12 +37,34 @@ void Shell::printBanner() const {
               << "       LINUX MINI SHELL v1.0\n"
               << "       Custom Process Manager\n"
               << "========================================\n"
-              << "Shell PID: " << getpid() << " | Parent PID: " << getppid() << "\n\n";
+              << "Shell PID: " << getpid() << " | Parent PID: " << getppid() << "\n"
+              << "Type 'help' for built-in commands.\n\n";
+}
+
+std::string Shell::buildPrompt() const {
+    std::string cwd = Builtins::currentWorkingDirectory();
+    if (cwd.empty()) {
+        cwd = "?";
+    } else {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && *home != '\0') {
+            const std::string homeStr(home);
+            if (cwd == homeStr) {
+                cwd = "~";
+            } else if (cwd.size() > homeStr.size() &&
+                       cwd.compare(0, homeStr.size(), homeStr) == 0 &&
+                       cwd[homeStr.size()] == '/') {
+                cwd = "~" + cwd.substr(homeStr.size());
+            }
+        }
+    }
+
+    return "mini-shell@linux:" + cwd + "$ ";
 }
 
 void Shell::printPrompt() const {
     // Flush stdout explicitly because the prompt does not end with a newline.
-    std::cout << prompt_ << std::flush;
+    std::cout << buildPrompt() << std::flush;
 }
 
 void Shell::checkBackgroundProcesses() const {
@@ -66,6 +92,7 @@ void Shell::processLine(const std::string& line) {
 
     if (!parsed.success) {
         std::cerr << parsed.errorMessage << '\n';
+        builtinContext_.lastExitStatus = 2;
         executor_.setLastExitStatus(2);
         return;
     }
@@ -74,27 +101,9 @@ void Shell::processLine(const std::string& line) {
         return;
     }
 
-    if (parsed.pipeline.commands.size() > 1) {
-        std::cerr << "mini-shell: pipelines (|) will be added in Phase 6\n";
-        executor_.setLastExitStatus(1);
-        return;
-    }
+    // Record every non-empty syntactically valid command in history.
+    builtinContext_.history.push_back(line);
 
-    const SimpleCommand& cmd = parsed.pipeline.commands[0];
-
-    // Minimal exit command until Phase 4 adds the full Builtins module.
-    if (cmd.args.size() == 1 && cmd.args[0] == "exit") {
-        std::cout << "Exiting mini-shell...\n";
-        executor_.setLastExitStatus(0);
-        running_ = false;
-        return;
-    }
-
-    if (!cmd.inputFile.empty() || !cmd.outputFile.empty() || !cmd.errorFile.empty()) {
-        std::cerr << "mini-shell: I/O redirection (<, >, >>, 2>) will be added in Phase 5\n";
-        executor_.setLastExitStatus(1);
-        return;
-    }
-
-    executor_.executeSingle(cmd, parsed.pipeline.background);
+    const ExecutionResult res = executor_.executePipeline(parsed.pipeline, builtinContext_);
+    builtinContext_.lastExitStatus = res.exitStatus;
 }

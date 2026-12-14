@@ -1,18 +1,20 @@
 #ifndef EXECUTOR_HPP
 #define EXECUTOR_HPP
 
+#include "Builtins.hpp"
 #include "Parser.hpp"
 
 #include <sys/types.h>
 #include <vector>
 
 /**
- * @brief Result returned after executing a foreground or background command.
+ * @brief Result returned after executing a foreground or background command/pipeline.
  */
 struct ExecutionResult {
     bool launched = false;
     bool isBackground = false;
     pid_t pid = -1;
+    std::vector<pid_t> pids;
     int exitStatus = 0;
 };
 
@@ -27,7 +29,7 @@ struct ReapedProcess {
 };
 
 /**
- * @brief Executes parsed commands using POSIX process creation system calls.
+ * @brief Executes parsed commands, I/O redirections, and multi-stage pipelines.
  */
 class Executor {
 public:
@@ -35,9 +37,26 @@ public:
     ~Executor() = default;
 
     /**
-     * @brief Executes a single SimpleCommand in foreground or background.
+     * @brief Executes a single external SimpleCommand in foreground or background.
      */
     ExecutionResult executeSingle(const SimpleCommand& cmd, bool background) const;
+
+    /**
+     * @brief Executes a multi-command Pipeline connected with POSIX pipe().
+     */
+    ExecutionResult executePipeline(const Pipeline& pipeline, BuiltinContext& context) const;
+
+    /**
+     * @brief Executes a built-in command with optional I/O redirections,
+     *        restoring the shell's original file descriptors via RAII.
+     */
+    int executeBuiltin(const SimpleCommand& cmd, BuiltinContext& context) const;
+
+    /**
+     * @brief Applies <, >, >>, and 2> redirections to the current process.
+     * @return true on success, false if opening or duplicating any fd fails.
+     */
+    static bool applyRedirections(const SimpleCommand& cmd);
 
     /**
      * @brief Reaps any finished child processes without blocking (prevents zombies).
@@ -57,7 +76,7 @@ public:
 private:
     mutable int lastExitStatus_ = 0;
 
-    static int waitForChild(pid_t pid);
+    static int waitForChild(pid_t pid, bool reportSigpipe = true);
     static int decodeWaitStatus(int status, bool& outSignaled, int& outSignal);
 };
 

@@ -1,10 +1,222 @@
 #include "Executor.hpp"
 
 #include <cerrno>
+#include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <sys/wait.h>
 #include <unistd.h>
+
+namespace {
+
+/**
+ * @brief RAII wrapper for a POSIX file descriptor. Automatically closes on scope exit.
+ */
+class UniqueFd {
+public:
+    explicit UniqueFd(int fd = -1) : fd_(fd) {}
+    ~UniqueFd() { reset(); }
+
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+
+    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    int get() const { return fd_; }
+    bool valid() const { return fd_ >= 0; }
+
+    int release() {
+        const int tmp = fd_;
+        fd_ = -1;
+        return tmp;
+    }
+
+    void reset(int newFd = -1) {
+        if (fd_ >= 0) {
+            close(fd_);
+        }
+        fd_ = newFd;
+    }
+
+private:
+    int fd_;
+};
+
+/**
+ * @brief Saves STDIN/STDOUT/STDERR before built-in redirection and restores them on exit.
+ */
+class StdFdRestorer {
+public:
+    StdFdRestorer(bool saveIn, bool saveOut, bool saveErr) {
+        if (saveIn) {
+            savedIn_.reset(dup(STDIN_FILENO));
+            if (!savedIn_.valid()) {
+                ok_ = false;
+            }
+        }
+        if (ok_ && saveOut) {
+            savedOut_.reset(dup(STDOUT_FILENO));
+            if (!savedOut_.valid()) {
+                ok_ = false;
+            }
+        }
+        if (ok_ && saveErr) {
+            savedErr_.reset(dup(STDERR_FILENO));
+            if (!savedErr_.valid()) {
+                ok_ = false;
+            }
+        }
+    }
+
+    ~StdFdRestorer() {
+        std::cout.flush();
+        std::cerr.flush();
+        if (savedIn_.valid()) {
+            dup2(savedIn_.get(), STDIN_FILENO);
+        }
+        if (savedOut_.valid()) {
+            dup2(savedOut_.get(), STDOUT_FILENO);
+        }
+        if (savedErr_.valid()) {
+            dup2(savedErr_.get(), STDERR_FILENO);
+        }
+    }
+
+    StdFdRestorer(const StdFdRestorer&) = delete;
+    StdFdRestorer& operator=(const StdFdRestorer&) = delete;
+
+    bool ok() const { return ok_; }
+
+private:
+    UniqueFd savedIn_;
+    UniqueFd savedOut_;
+    UniqueFd savedErr_;
+    bool ok_ = true;
+};
+
+bool dupFdToTarget(int srcFd, int targetFd, const std::string& label) {
+    if (srcFd == targetFd) {
+        return true;
+    }
+    while (dup2(srcFd, targetFd) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        std::cerr << "mini-shell: dup2 failed for " << label << ": "
+                  << std::strerror(errno) << '\n';
+        return false;
+    }
+    return true;
+}
+
+bool redirectFileToFd(const std::string& path, int flags, mode_t mode, int targetFd) {
+    UniqueFd fd(open(path.c_str(), flags, mode));
+    if (!fd.valid()) {
+        std::cerr << "mini-shell: " << path << ": " << std::strerror(errno) << '\n';
+        return false;
+    }
+
+    if (fd.get() != targetFd) {
+        if (!dupFdToTarget(fd.get(), targetFd, path)) {
+            return false;
+        }
+    } else {
+        fd.release();
+    }
+
+    return true;
+}
+
+std::vector<char*> buildArgv(const SimpleCommand& cmd) {
+    std::vector<char*> argv;
+    argv.reserve(cmd.args.size() + 1);
+    for (const std::string& arg : cmd.args) {
+        argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    return argv;
+}
+
+[[noreturn]] void execCommandOrExit(const SimpleCommand& cmd,
+                                    const std::vector<char*>& argv) {
+    execvp(argv[0], argv.data());
+
+    const int err = errno;
+    if (err == ENOENT) {
+        std::cerr << "mini-shell: " << cmd.args[0] << ": command not found\n";
+        _exit(127);
+    }
+    std::cerr << "mini-shell: " << cmd.args[0] << ": "
+              << std::strerror(err) << '\n';
+    _exit(err == EACCES ? 126 : 127);
+}
+
+} // namespace
+
+bool Executor::applyRedirections(const SimpleCommand& cmd) {
+    if (!cmd.inputFile.empty()) {
+        if (!redirectFileToFd(cmd.inputFile, O_RDONLY, 0, STDIN_FILENO)) {
+            return false;
+        }
+    }
+
+    if (!cmd.outputFile.empty()) {
+        const int flags = O_WRONLY | O_CREAT | (cmd.appendOutput ? O_APPEND : O_TRUNC);
+        if (!redirectFileToFd(cmd.outputFile, flags, 0644, STDOUT_FILENO)) {
+            return false;
+        }
+    }
+
+    if (!cmd.errorFile.empty()) {
+        const int flags = O_WRONLY | O_CREAT | O_TRUNC;
+        if (!redirectFileToFd(cmd.errorFile, flags, 0644, STDERR_FILENO)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+int Executor::executeBuiltin(const SimpleCommand& cmd, BuiltinContext& context) const {
+    const bool hasIn = !cmd.inputFile.empty();
+    const bool hasOut = !cmd.outputFile.empty();
+    const bool hasErr = !cmd.errorFile.empty();
+
+    if (!hasIn && !hasOut && !hasErr) {
+        const int status = Builtins::execute(cmd, context);
+        lastExitStatus_ = status;
+        return status;
+    }
+
+    std::cout.flush();
+    std::cerr.flush();
+
+    StdFdRestorer restorer(hasIn, hasOut, hasErr);
+    if (!restorer.ok()) {
+        std::cerr << "mini-shell: failed to save file descriptors: "
+                  << std::strerror(errno) << '\n';
+        lastExitStatus_ = 1;
+        context.lastExitStatus = 1;
+        return 1;
+    }
+
+    if (!applyRedirections(cmd)) {
+        lastExitStatus_ = 1;
+        context.lastExitStatus = 1;
+        return 1;
+    }
+
+    const int status = Builtins::execute(cmd, context);
+    lastExitStatus_ = status;
+    return status;
+}
 
 ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool background) const {
     ExecutionResult result;
@@ -14,16 +226,8 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool backgroun
         return result;
     }
 
-    // Build a NULL-terminated argv array for execvp() before fork()
-    // so the child performs no C++ heap allocations between fork() and execvp().
-    std::vector<char*> argv;
-    argv.reserve(cmd.args.size() + 1);
-    for (const std::string& arg : cmd.args) {
-        argv.push_back(const_cast<char*>(arg.c_str()));
-    }
-    argv.push_back(nullptr);
+    const std::vector<char*> argv = buildArgv(cmd);
 
-    // Flush parent stdio buffers before fork() so buffered output is not duplicated in the child.
     std::cout.flush();
     std::cerr.flush();
 
@@ -36,23 +240,15 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool backgroun
     }
 
     if (pid == 0) {
-        // --- Child Process ---
-        execvp(argv[0], argv.data());
-
-        // execvp() only returns if an error occurred.
-        const int err = errno;
-        if (err == ENOENT) {
-            std::cerr << "mini-shell: " << cmd.args[0] << ": command not found\n";
-            _exit(127);
+        if (!applyRedirections(cmd)) {
+            _exit(1);
         }
-        std::cerr << "mini-shell: " << cmd.args[0] << ": "
-                  << std::strerror(err) << '\n';
-        _exit(err == EACCES ? 126 : 127);
+        execCommandOrExit(cmd, argv);
     }
 
-    // --- Parent Process ---
     result.launched = true;
     result.pid = pid;
+    result.pids.push_back(pid);
 
     if (background) {
         std::cout << "[bg] Started PID " << pid
@@ -64,6 +260,145 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool backgroun
     const int status = waitForChild(pid);
     lastExitStatus_ = status;
     result.exitStatus = status;
+    return result;
+}
+
+ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
+                                          BuiltinContext& context) const {
+    ExecutionResult result;
+    result.isBackground = pipeline.background;
+
+    const std::size_t count = pipeline.commands.size();
+    if (count == 0) {
+        return result;
+    }
+
+    if (count == 1) {
+        const SimpleCommand& cmd = pipeline.commands[0];
+        if (Builtins::isBuiltin(cmd.args[0])) {
+            if (pipeline.background) {
+                std::cerr << "mini-shell: built-in command '" << cmd.args[0]
+                          << "' cannot run in background\n";
+                lastExitStatus_ = 1;
+                context.lastExitStatus = 1;
+                result.exitStatus = 1;
+                return result;
+            }
+            result.exitStatus = executeBuiltin(cmd, context);
+            return result;
+        }
+        return executeSingle(cmd, pipeline.background);
+    }
+
+    std::cout.flush();
+    std::cerr.flush();
+
+    UniqueFd prevReadFd;
+    std::vector<pid_t> childPids;
+    childPids.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const SimpleCommand& cmd = pipeline.commands[i];
+        const bool isLast = (i + 1 == count);
+
+        UniqueFd nextReadFd;
+        UniqueFd nextWriteFd;
+        if (!isLast) {
+            int pipefd[2] = {-1, -1};
+            if (pipe(pipefd) < 0) {
+                std::cerr << "mini-shell: pipe failed: " << std::strerror(errno) << '\n';
+                for (pid_t launchedPid : childPids) {
+                    waitForChild(launchedPid, false);
+                }
+                lastExitStatus_ = 1;
+                result.exitStatus = 1;
+                return result;
+            }
+            nextReadFd.reset(pipefd[0]);
+            nextWriteFd.reset(pipefd[1]);
+        }
+
+        const bool builtin = Builtins::isBuiltin(cmd.args[0]);
+        const std::vector<char*> argv = builtin ? std::vector<char*>{} : buildArgv(cmd);
+
+        const pid_t pid = fork();
+        if (pid < 0) {
+            std::cerr << "mini-shell: fork failed in pipeline: "
+                      << std::strerror(errno) << '\n';
+            prevReadFd.reset();
+            nextReadFd.reset();
+            nextWriteFd.reset();
+            for (pid_t launchedPid : childPids) {
+                waitForChild(launchedPid, false);
+            }
+            lastExitStatus_ = 1;
+            result.exitStatus = 1;
+            return result;
+        }
+
+        if (pid == 0) {
+            // --- Child stage i ---
+            if (prevReadFd.valid()) {
+                if (!dupFdToTarget(prevReadFd.get(), STDIN_FILENO, "pipe stdin")) {
+                    _exit(1);
+                }
+                prevReadFd.reset();
+            }
+
+            if (!isLast) {
+                nextReadFd.reset();
+                if (!dupFdToTarget(nextWriteFd.get(), STDOUT_FILENO, "pipe stdout")) {
+                    _exit(1);
+                }
+                nextWriteFd.reset();
+            }
+
+            // Explicit file redirections (<, >, >>, 2>) override pipe endpoints if provided.
+            if (!applyRedirections(cmd)) {
+                _exit(1);
+            }
+
+            if (builtin) {
+                const int status = Builtins::execute(cmd, context);
+                std::cout.flush();
+                std::cerr.flush();
+                _exit(status);
+            }
+
+            execCommandOrExit(cmd, argv);
+        }
+
+        // --- Parent ---
+        childPids.push_back(pid);
+
+        // Close pipe ends no longer needed by the parent so downstream stages receive EOF.
+        prevReadFd.reset();
+        nextWriteFd.reset();
+        prevReadFd = std::move(nextReadFd);
+    }
+
+    result.launched = true;
+    result.pids = childPids;
+    result.pid = childPids.back();
+
+    if (pipeline.background) {
+        std::cout << "[bg] Started pipeline (" << count << " stages, last PID "
+                  << result.pid << ")\n";
+        result.exitStatus = 0;
+        return result;
+    }
+
+    int finalStatus = 0;
+    for (std::size_t i = 0; i < childPids.size(); ++i) {
+        const bool isLastStage = (i + 1 == childPids.size());
+        const int stageStatus = waitForChild(childPids[i], isLastStage);
+        if (isLastStage) {
+            finalStatus = stageStatus;
+        }
+    }
+
+    lastExitStatus_ = finalStatus;
+    result.exitStatus = finalStatus;
     return result;
 }
 
@@ -79,7 +414,6 @@ std::vector<ReapedProcess> Executor::reapFinishedChildren() const {
         reaped.push_back(info);
     }
 
-    // ECHILD simply means there are no child processes left to reap.
     if (pid < 0 && errno != ECHILD) {
         std::cerr << "mini-shell: waitpid(WNOHANG) error: "
                   << std::strerror(errno) << '\n';
@@ -88,7 +422,7 @@ std::vector<ReapedProcess> Executor::reapFinishedChildren() const {
     return reaped;
 }
 
-int Executor::waitForChild(pid_t pid) {
+int Executor::waitForChild(pid_t pid, bool reportSigpipe) {
     int rawStatus = 0;
     while (waitpid(pid, &rawStatus, 0) < 0) {
         if (errno == EINTR) {
@@ -101,7 +435,7 @@ int Executor::waitForChild(pid_t pid) {
     bool signaled = false;
     int termSignal = 0;
     const int exitCode = decodeWaitStatus(rawStatus, signaled, termSignal);
-    if (signaled) {
+    if (signaled && (reportSigpipe || termSignal != SIGPIPE)) {
         std::cerr << "Process " << pid << " terminated by signal " << termSignal << '\n';
     }
     return exitCode;
