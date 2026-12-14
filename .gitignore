@@ -1,0 +1,23 @@
+# Compiled binaries and object files
+build/
+*.o
+*.out
+mini_shell
+
+# Debug & profiling artifacts
+*.dSYM/
+vgcore.*
+core
+core.*
+
+# CMake artifacts (if used later)
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Editor / OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
