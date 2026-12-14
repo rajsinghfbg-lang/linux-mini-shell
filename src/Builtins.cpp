@@ -1,5 +1,6 @@
 #include "Builtins.hpp"
 
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,24 @@
 #include <stdexcept>
 #include <unistd.h>
 
+extern char** environ;
+
 namespace {
+
+bool isValidEnvName(const std::string& name) {
+    if (name.empty()) {
+        return false;
+    }
+    if (!std::isalpha(static_cast<unsigned char>(name[0])) && name[0] != '_') {
+        return false;
+    }
+    for (std::size_t i = 1; i < name.size(); ++i) {
+        if (!std::isalnum(static_cast<unsigned char>(name[i])) && name[i] != '_') {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool parseLongStrict(const std::string& text, long& outValue) {
     if (text.empty()) {
@@ -34,7 +52,10 @@ bool Builtins::isBuiltin(const std::string& commandName) {
            commandName == "help" ||
            commandName == "exit" ||
            commandName == "clear" ||
-           commandName == "history";
+           commandName == "history" ||
+           commandName == "export" ||
+           commandName == "unset" ||
+           commandName == "env";
 }
 
 int Builtins::execute(const SimpleCommand& cmd, BuiltinContext& context) {
@@ -59,6 +80,12 @@ int Builtins::execute(const SimpleCommand& cmd, BuiltinContext& context) {
         status = handleClear();
     } else if (name == "history") {
         status = handleHistory(cmd.args, context);
+    } else if (name == "export") {
+        status = handleExport(cmd.args);
+    } else if (name == "unset") {
+        status = handleUnset(cmd.args);
+    } else if (name == "env") {
+        status = handleEnv();
     } else {
         status = 127;
     }
@@ -172,7 +199,10 @@ int Builtins::handleHelp() {
     std::cout << "Linux Mini Shell v1.0 - Built-in Commands:\n"
               << "  cd [dir]          Change current working directory (supports ~ and -)\n"
               << "  pwd               Print current working directory\n"
-              << "  echo [-n] ...     Display text arguments\n"
+              << "  echo [-n] ...     Display text arguments (supports $VAR and $?)\n"
+              << "  export [K=V]      Set or display environment variables\n"
+              << "  unset <VAR>       Remove an environment variable\n"
+              << "  env               Display all environment variables\n"
               << "  history [N]       Show command history (or 'history clear')\n"
               << "  clear             Clear the terminal screen\n"
               << "  help              Show this help message\n"
@@ -183,7 +213,8 @@ int Builtins::handleHelp() {
               << "  jobs              Display active background jobs\n"
               << "  procinfo <PID>    Display detailed /proc stats for a process\n"
               << "  kill [-SIG] <PID> Send signal to PID or %jobID (default SIGTERM)\n"
-              << "  wait <PID>        Wait for a background child PID or %jobID\n";
+              << "  wait <PID>        Wait for a background child PID or %jobID\n"
+              << "\nOperators: <, >, >>, 2>, |, &, &&, ||   |   Tab: autocomplete   Up/Down: history\n";
     return 0;
 }
 
@@ -246,6 +277,72 @@ int Builtins::handleHistory(const std::vector<std::string>& args, BuiltinContext
 
     for (std::size_t i = 0; i < context.history.size(); ++i) {
         std::cout << std::setw(5) << (i + 1) << "  " << context.history[i] << '\n';
+    }
+    return 0;
+}
+
+int Builtins::handleExport(const std::vector<std::string>& args) {
+    if (args.size() == 1) {
+        return handleEnv();
+    }
+
+    int status = 0;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string& item = args[i];
+        const std::size_t eqPos = item.find('=');
+        if (eqPos == std::string::npos) {
+            if (!isValidEnvName(item)) {
+                std::cerr << "mini-shell: export: '" << item
+                          << "': not a valid identifier\n";
+                status = 1;
+            }
+            continue;
+        }
+
+        const std::string name = item.substr(0, eqPos);
+        const std::string value = item.substr(eqPos + 1);
+        if (!isValidEnvName(name)) {
+            std::cerr << "mini-shell: export: '" << item
+                      << "': not a valid identifier\n";
+            status = 1;
+            continue;
+        }
+        if (setenv(name.c_str(), value.c_str(), 1) != 0) {
+            std::cerr << "mini-shell: export: " << std::strerror(errno) << '\n';
+            status = 1;
+        }
+    }
+    return status;
+}
+
+int Builtins::handleUnset(const std::vector<std::string>& args) {
+    if (args.size() < 2) {
+        std::cerr << "Usage: unset <VAR>...\n";
+        return 1;
+    }
+
+    int status = 0;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (!isValidEnvName(args[i])) {
+            std::cerr << "mini-shell: unset: '" << args[i]
+                      << "': not a valid identifier\n";
+            status = 1;
+            continue;
+        }
+        if (unsetenv(args[i].c_str()) != 0) {
+            std::cerr << "mini-shell: unset: " << std::strerror(errno) << '\n';
+            status = 1;
+        }
+    }
+    return status;
+}
+
+int Builtins::handleEnv() {
+    if (environ == nullptr) {
+        return 0;
+    }
+    for (char** env = environ; *env != nullptr; ++env) {
+        std::cout << *env << '\n';
     }
     return 0;
 }

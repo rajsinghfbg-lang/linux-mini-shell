@@ -1,5 +1,6 @@
 #include "Builtins.hpp"
 #include "Executor.hpp"
+#include "LineEditor.hpp"
 #include "Parser.hpp"
 
 #include <cassert>
@@ -261,6 +262,60 @@ void testPipelines() {
     std::remove(outFile.c_str());
 }
 
+void testChainingExportAndCompletion() {
+    Executor exec;
+    BuiltinContext ctx;
+    JobManager jobMgr;
+    const std::string outFile = "/tmp/mini_shell_chain_out.txt";
+    std::remove(outFile.c_str());
+
+    // 1. export, $VAR expansion, and unset
+    {
+        const ParseResult exp = Parser::parse("export MINI_DEMO_KEY=hello_world");
+        assert(exp.success);
+        assert(exec.executeChain(exp.chain, ctx, jobMgr) == 0);
+
+        const ParseResult echoVar = Parser::parse("echo $MINI_DEMO_KEY > " + outFile);
+        assert(echoVar.success);
+        assert(exec.executeChain(echoVar.chain, ctx, jobMgr) == 0);
+        assert(readWholeFile(outFile) == "hello_world\n");
+
+        const ParseResult un = Parser::parse("unset MINI_DEMO_KEY");
+        assert(un.success);
+        assert(exec.executeChain(un.chain, ctx, jobMgr) == 0);
+
+        const ParseResult afterUnset = Parser::parse("echo \"$MINI_DEMO_KEY\" > " + outFile);
+        assert(afterUnset.success);
+        assert(exec.executeChain(afterUnset.chain, ctx, jobMgr) == 0);
+        assert(readWholeFile(outFile) == "\n");
+    }
+
+    // 2. && and || short-circuit logic
+    {
+        const ParseResult p1 = Parser::parse("/bin/false && echo wrong > " + outFile + " || echo recovered > " + outFile);
+        assert(p1.success);
+        assert(exec.executeChain(p1.chain, ctx, jobMgr) == 0);
+        assert(readWholeFile(outFile) == "recovered\n");
+
+        const ParseResult p2 = Parser::parse("/bin/true && echo ok > " + outFile + " || echo skipped > " + outFile);
+        assert(p2.success);
+        assert(exec.executeChain(p2.chain, ctx, jobMgr) == 0);
+        assert(readWholeFile(outFile) == "ok\n");
+    }
+
+    // 3. Tab completion helper
+    {
+        const auto matches = LineEditor::completeToken("procin", true);
+        assert(matches.size() == 1);
+        assert(matches[0] == "procinfo");
+
+        const std::string lcp = LineEditor::longestCommonPrefix({"proc", "procinfo"});
+        assert(lcp == "proc");
+    }
+
+    std::remove(outFile.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -272,7 +327,8 @@ int main() {
     testBuiltinExitAndHistory();
     testRedirections();
     testPipelines();
+    testChainingExportAndCompletion();
 
-    std::cout << "All execution, builtin, redirection, and pipeline tests passed!\n";
+    std::cout << "All execution, builtin, redirection, pipeline, and chaining tests passed!\n";
     return 0;
 }

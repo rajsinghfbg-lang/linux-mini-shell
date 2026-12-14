@@ -14,7 +14,18 @@ enum class TokenType {
     REDIRECT_OUT,    // >
     REDIRECT_APPEND, // >>
     REDIRECT_ERR,    // 2>
-    BACKGROUND       // &
+    BACKGROUND,      // &
+    AND_IF,          // &&
+    OR_IF            // ||
+};
+
+/**
+ * @brief Logical chaining operator following a pipeline.
+ */
+enum class ChainOperator {
+    NONE,
+    AND, // &&
+    OR   // ||
 };
 
 /**
@@ -37,11 +48,19 @@ struct SimpleCommand {
 };
 
 /**
- * @brief Represents a full command line (one or more piped commands).
+ * @brief Represents a full command pipeline (one or more piped commands).
  */
 struct Pipeline {
     std::vector<SimpleCommand> commands;
     bool background = false;
+};
+
+/**
+ * @brief One pipeline in a chained command line (e.g., cmd1 && cmd2 || cmd3).
+ */
+struct PipelineEntry {
+    Pipeline pipeline;
+    ChainOperator nextOp = ChainOperator::NONE;
 };
 
 /**
@@ -52,27 +71,30 @@ struct ParseResult {
     std::string errorMessage;
     std::vector<Token> tokens;
     Pipeline pipeline;
+    std::vector<PipelineEntry> chain;
 };
 
 /**
- * @brief Converts raw user input into structured tokens and a validated Pipeline.
+ * @brief Converts raw user input into structured tokens, expanding variables
+ *        ($VAR, ${VAR}, $?) and building validated pipelines and chains.
  */
 class Parser {
 public:
     /**
-     * @brief Splits raw input into lexical tokens, handling quotes and escapes.
+     * @brief Splits raw input into lexical tokens, handling quotes, escapes, and variables.
      */
     static bool tokenize(const std::string& input,
                          std::vector<Token>& outTokens,
-                         std::string& outError);
+                         std::string& outError,
+                         int lastExitStatus = 0);
 
     /**
-     * @brief Tokenizes and parses raw input into a Pipeline structure.
+     * @brief Tokenizes and parses raw input into a Pipeline/Chain structure.
      */
-    static ParseResult parse(const std::string& input);
+    static ParseResult parse(const std::string& input, int lastExitStatus = 0);
 
     /**
-     * @brief Returns a human-readable label for a TokenType (useful for debugging/tests).
+     * @brief Returns a human-readable label for a TokenType.
      */
     static std::string tokenTypeName(TokenType type);
 };

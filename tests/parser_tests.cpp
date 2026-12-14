@@ -1,6 +1,7 @@
 #include "Parser.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 
 namespace {
@@ -86,6 +87,42 @@ void testSyntaxErrors() {
     assert(!Parser::parse("&").success);
 }
 
+void testCommandChainingAndVariables() {
+    setenv("MINI_SHELL_TEST_VAR", "linux_os", 1);
+
+    // Variable expansion respects single vs double quotes and $?
+    const ParseResult vars = Parser::parse(
+        R"(echo $MINI_SHELL_TEST_VAR "${MINI_SHELL_TEST_VAR}_2" '$MINI_SHELL_TEST_VAR' \$MINI_SHELL_TEST_VAR $?)",
+        42);
+    assert(vars.success);
+    assert(vars.pipeline.commands.size() == 1);
+    const auto& args = vars.pipeline.commands[0].args;
+    assert(args.size() == 6);
+    assert(args[1] == "linux_os");
+    assert(args[2] == "linux_os_2");
+    assert(args[3] == "$MINI_SHELL_TEST_VAR");
+    assert(args[4] == "$MINI_SHELL_TEST_VAR");
+    assert(args[5] == "42");
+
+    unsetenv("MINI_SHELL_TEST_VAR");
+
+    // Chained pipelines with && and ||
+    const ParseResult chainRes = Parser::parse("ls | grep cpp && echo ok || echo fail");
+    assert(chainRes.success);
+    assert(chainRes.chain.size() == 3);
+    assert(chainRes.chain[0].pipeline.commands.size() == 2);
+    assert(chainRes.chain[0].nextOp == ChainOperator::AND);
+    assert(chainRes.chain[1].nextOp == ChainOperator::OR);
+    assert(chainRes.chain[2].nextOp == ChainOperator::NONE);
+
+    // Invalid chain syntax
+    assert(!Parser::parse("&& ls").success);
+    assert(!Parser::parse("|| ls").success);
+    assert(!Parser::parse("ls &&").success);
+    assert(!Parser::parse("ls ||").success);
+    assert(!Parser::parse("ls && || pwd").success);
+}
+
 } // namespace
 
 int main() {
@@ -96,6 +133,7 @@ int main() {
     testPipelineAndBackground();
     testWhitespaceOnly();
     testSyntaxErrors();
+    testCommandChainingAndVariables();
 
     std::cout << "All parser tests passed!\n";
     return 0;

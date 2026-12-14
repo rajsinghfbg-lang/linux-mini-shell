@@ -1,6 +1,7 @@
 #include "Parser.hpp"
 
 #include <cctype>
+#include <cstdlib>
 
 namespace {
 
@@ -15,21 +16,85 @@ bool isRedirectionToken(TokenType type) {
            type == TokenType::REDIRECT_ERR;
 }
 
+bool isVarStartChar(char ch) {
+    return std::isalpha(static_cast<unsigned char>(ch)) || ch == '_';
+}
+
+bool isVarBodyChar(char ch) {
+    return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+}
+
 void flushCurrentWord(std::vector<Token>& tokens,
                       std::string& current,
                       bool& inToken) {
     if (inToken) {
-        tokens.push_back({TokenType::WORD, current});
+        tokens.push_back({TokenType::WORD, std::move(current)});
         current.clear();
         inToken = false;
     }
+}
+
+void expandVariable(const std::string& input,
+                    std::size_t& index,
+                    int lastExitStatus,
+                    std::string& current) {
+    const std::size_t n = input.size();
+    if (index + 1 >= n) {
+        current.push_back('$');
+        return;
+    }
+
+    const char next = input[index + 1];
+    if (next == '?') {
+        current += std::to_string(lastExitStatus);
+        ++index;
+        return;
+    }
+
+    if (next == '{') {
+        const std::size_t closeBrace = input.find('}', index + 2);
+        if (closeBrace != std::string::npos && closeBrace > index + 2) {
+            const std::string varName = input.substr(index + 2, closeBrace - (index + 2));
+            if (varName == "?") {
+                current += std::to_string(lastExitStatus);
+                index = closeBrace;
+                return;
+            }
+            const char* val = std::getenv(varName.c_str());
+            if (val != nullptr) {
+                current += val;
+            }
+            index = closeBrace;
+            return;
+        }
+        current.push_back('$');
+        return;
+    }
+
+    if (!isVarStartChar(next)) {
+        current.push_back('$');
+        return;
+    }
+
+    std::size_t end = index + 1;
+    while (end < n && isVarBodyChar(input[end])) {
+        ++end;
+    }
+
+    const std::string varName = input.substr(index + 1, end - (index + 1));
+    const char* val = std::getenv(varName.c_str());
+    if (val != nullptr) {
+        current += val;
+    }
+    index = end - 1;
 }
 
 } // namespace
 
 bool Parser::tokenize(const std::string& input,
                       std::vector<Token>& outTokens,
-                      std::string& outError) {
+                      std::string& outError,
+                      int lastExitStatus) {
     outTokens.clear();
     outError.clear();
 
@@ -67,6 +132,8 @@ bool Parser::tokenize(const std::string& input,
                 } else {
                     current.push_back(ch);
                 }
+            } else if (ch == '$') {
+                expandVariable(input, i, lastExitStatus, current);
             } else {
                 current.push_back(ch);
             }
@@ -101,6 +168,12 @@ bool Parser::tokenize(const std::string& input,
             continue;
         }
 
+        if (ch == '$') {
+            expandVariable(input, i, lastExitStatus, current);
+            inToken = true;
+            continue;
+        }
+
         // Recognize "2>" only at the start of a token so filenames like "file2>out" work properly.
         if (!inToken && ch == '2' && i + 1 < n && input[i + 1] == '>') {
             outTokens.push_back({TokenType::REDIRECT_ERR, "2>"});
@@ -121,9 +194,19 @@ bool Parser::tokenize(const std::string& input,
             } else if (ch == '<') {
                 outTokens.push_back({TokenType::REDIRECT_IN, "<"});
             } else if (ch == '|') {
-                outTokens.push_back({TokenType::PIPE, "|"});
+                if (i + 1 < n && input[i + 1] == '|') {
+                    outTokens.push_back({TokenType::OR_IF, "||"});
+                    ++i;
+                } else {
+                    outTokens.push_back({TokenType::PIPE, "|"});
+                }
             } else if (ch == '&') {
-                outTokens.push_back({TokenType::BACKGROUND, "&"});
+                if (i + 1 < n && input[i + 1] == '&') {
+                    outTokens.push_back({TokenType::AND_IF, "&&"});
+                    ++i;
+                } else {
+                    outTokens.push_back({TokenType::BACKGROUND, "&"});
+                }
             }
             continue;
         }
@@ -145,10 +228,10 @@ bool Parser::tokenize(const std::string& input,
     return true;
 }
 
-ParseResult Parser::parse(const std::string& input) {
+ParseResult Parser::parse(const std::string& input, int lastExitStatus) {
     ParseResult result;
 
-    if (!tokenize(input, result.tokens, result.errorMessage)) {
+    if (!tokenize(input, result.tokens, result.errorMessage, lastExitStatus)) {
         result.success = false;
         return result;
     }
@@ -158,6 +241,7 @@ ParseResult Parser::parse(const std::string& input) {
         return result;
     }
 
+    Pipeline currentPipeline;
     SimpleCommand currentCmd;
     const std::size_t count = result.tokens.size();
 
@@ -203,13 +287,38 @@ ParseResult Parser::parse(const std::string& input) {
                 result.success = false;
                 return result;
             }
-            result.pipeline.commands.push_back(currentCmd);
+            currentPipeline.commands.push_back(std::move(currentCmd));
             currentCmd = SimpleCommand{};
             continue;
         }
 
+        if (tok.type == TokenType::AND_IF || tok.type == TokenType::OR_IF) {
+            if (currentCmd.args.empty()) {
+                result.errorMessage = "Syntax error: unexpected token '" + tok.value + "'";
+                result.success = false;
+                return result;
+            }
+            if (i + 1 >= count) {
+                result.errorMessage =
+                    "Syntax error: unexpected end of command after '" + tok.value + "'";
+                result.success = false;
+                return result;
+            }
+            currentPipeline.commands.push_back(std::move(currentCmd));
+            currentCmd = SimpleCommand{};
+
+            PipelineEntry entry;
+            entry.pipeline = std::move(currentPipeline);
+            entry.nextOp = (tok.type == TokenType::AND_IF)
+                               ? ChainOperator::AND
+                               : ChainOperator::OR;
+            result.chain.push_back(std::move(entry));
+            currentPipeline = Pipeline{};
+            continue;
+        }
+
         if (tok.type == TokenType::BACKGROUND) {
-            if (currentCmd.args.empty() && result.pipeline.commands.empty()) {
+            if (currentCmd.args.empty() && currentPipeline.commands.empty()) {
                 result.errorMessage = "Syntax error: unexpected token '&'";
                 result.success = false;
                 return result;
@@ -220,7 +329,7 @@ ParseResult Parser::parse(const std::string& input) {
                 result.success = false;
                 return result;
             }
-            result.pipeline.background = true;
+            currentPipeline.background = true;
             continue;
         }
     }
@@ -231,7 +340,15 @@ ParseResult Parser::parse(const std::string& input) {
         return result;
     }
 
-    result.pipeline.commands.push_back(currentCmd);
+    currentPipeline.commands.push_back(std::move(currentCmd));
+
+    PipelineEntry lastEntry;
+    lastEntry.pipeline = std::move(currentPipeline);
+    lastEntry.nextOp = ChainOperator::NONE;
+    result.chain.push_back(std::move(lastEntry));
+
+    // Populate result.pipeline for single-pipeline callers and tests.
+    result.pipeline = result.chain[0].pipeline;
     result.success = true;
     return result;
 }
@@ -245,6 +362,8 @@ std::string Parser::tokenTypeName(TokenType type) {
         case TokenType::REDIRECT_APPEND: return "REDIRECT_APPEND";
         case TokenType::REDIRECT_ERR:    return "REDIRECT_ERR";
         case TokenType::BACKGROUND:      return "BACKGROUND";
+        case TokenType::AND_IF:          return "AND_IF";
+        case TokenType::OR_IF:           return "OR_IF";
     }
     return "UNKNOWN";
 }

@@ -1,9 +1,9 @@
 #include "Shell.hpp"
+#include "LineEditor.hpp"
 #include "Parser.hpp"
 #include "SignalHandler.hpp"
 
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <unistd.h>
@@ -28,9 +28,8 @@ int Shell::run() {
         }
 
         checkBackgroundProcesses();
-        printPrompt();
 
-        if (!readLine(rawLine)) {
+        if (!LineEditor::readLine(buildPrompt(), builtinContext_.history, rawLine)) {
             if (SignalHandler::sigtermReceived()) {
                 std::cout << "\nReceived SIGTERM. Shutting down mini-shell...\n";
                 builtinContext_.lastExitStatus = 128 + SIGTERM;
@@ -77,38 +76,13 @@ std::string Shell::buildPrompt() const {
     return "mini-shell@linux:" + cwd + "$ ";
 }
 
-void Shell::printPrompt() const {
-    // Flush stdout explicitly because the prompt does not end with a newline.
-    std::cout << buildPrompt() << std::flush;
-}
-
 void Shell::checkBackgroundProcesses() {
     SignalHandler::consumeSigchld();
     jobManager_.reapFinishedJobs(true);
 }
 
-bool Shell::readLine(std::string& outLine) const {
-    SignalHandler::clearSigint();
-    if (!std::getline(std::cin, outLine)) {
-        if (SignalHandler::consumeSigint()) {
-            // Reset C/C++ stream error flags caused by EINTR on Ctrl+C and re-prompt.
-            std::cin.clear();
-            std::clearerr(stdin);
-            outLine.clear();
-            std::cout << '\n';
-            return true;
-        }
-        return false;
-    }
-    if (SignalHandler::consumeSigint()) {
-        outLine.clear();
-        std::cout << '\n';
-    }
-    return true;
-}
-
 void Shell::processLine(const std::string& line) {
-    const ParseResult parsed = Parser::parse(line);
+    const ParseResult parsed = Parser::parse(line, builtinContext_.lastExitStatus);
 
     if (!parsed.success) {
         std::cerr << parsed.errorMessage << '\n';
@@ -117,18 +91,15 @@ void Shell::processLine(const std::string& line) {
         return;
     }
 
-    if (parsed.pipeline.commands.empty()) {
+    if (parsed.chain.empty()) {
         return;
     }
 
     // Record every non-empty syntactically valid command in history.
     builtinContext_.history.push_back(line);
 
-    const ExecutionResult res =
-        executor_.executePipeline(parsed.pipeline, builtinContext_, jobManager_, line);
-    builtinContext_.lastExitStatus = res.exitStatus;
+    executor_.executeChain(parsed.chain, builtinContext_, jobManager_, line);
 
-    // Discard any SIGINT flag that arrived while a foreground child was running
-    // (the child already handled it; print a clean newline if signaled).
+    // Discard any SIGINT flag that arrived while a foreground child was running.
     SignalHandler::consumeSigint();
 }

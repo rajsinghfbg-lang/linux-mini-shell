@@ -34,10 +34,8 @@ private:
     JobManager jobManager_;
 
     void printBanner() const;
-    void printPrompt() const;
     std::string buildPrompt() const;
     void checkBackgroundProcesses();
-    bool readLine(std::string& outLine) const;
     void processLine(const std::string& line);
 };
 

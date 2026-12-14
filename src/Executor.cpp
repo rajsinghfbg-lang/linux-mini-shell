@@ -465,6 +465,41 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
     return result;
 }
 
+int Executor::executeChain(const std::vector<PipelineEntry>& chain,
+                           BuiltinContext& context,
+                           JobManager& jobManager,
+                           const std::string& rawCommand) const {
+    if (chain.empty()) {
+        return lastExitStatus_;
+    }
+
+    int currentStatus = lastExitStatus_;
+    ChainOperator prevOp = ChainOperator::NONE;
+
+    for (std::size_t i = 0; i < chain.size(); ++i) {
+        if (context.shouldExit) {
+            break;
+        }
+
+        const bool shouldRun =
+            (prevOp == ChainOperator::NONE) ||
+            (prevOp == ChainOperator::AND && currentStatus == 0) ||
+            (prevOp == ChainOperator::OR && currentStatus != 0);
+
+        if (shouldRun) {
+            const ExecutionResult res =
+                executePipeline(chain[i].pipeline, context, jobManager, rawCommand);
+            currentStatus = res.exitStatus;
+        }
+
+        prevOp = chain[i].nextOp;
+    }
+
+    lastExitStatus_ = currentStatus;
+    context.lastExitStatus = currentStatus;
+    return currentStatus;
+}
+
 int Executor::waitForChild(pid_t pid, bool reportSigpipe) {
     int rawStatus = 0;
     while (waitpid(pid, &rawStatus, 0) < 0) {

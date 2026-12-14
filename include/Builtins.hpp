@@ -44,6 +44,9 @@ private:
     static int handleExit(const std::vector<std::string>& args, BuiltinContext& context);
     static int handleClear();
     static int handleHistory(const std::vector<std::string>& args, BuiltinContext& context);
+    static int handleExport(const std::vector<std::string>& args);
+    static int handleUnset(const std::vector<std::string>& args);
+    static int handleEnv();
 };
 
 #endif // BUILTINS_HPP

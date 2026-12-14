@@ -45,6 +45,14 @@ public:
                                     const std::string& rawCommand = "") const;
 
     /**
+     * @brief Executes a chain of pipelines separated by && and ||.
+     */
+    int executeChain(const std::vector<PipelineEntry>& chain,
+                     BuiltinContext& context,
+                     JobManager& jobManager,
+                     const std::string& rawCommand = "") const;
+
+    /**
      * @brief Executes a built-in or process-manager command with optional I/O redirections,
      *        restoring the shell's original file descriptors via RAII.
      */
