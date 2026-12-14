@@ -2,8 +2,10 @@
 #define EXECUTOR_HPP
 
 #include "Builtins.hpp"
+#include "JobManager.hpp"
 #include "Parser.hpp"
 
+#include <string>
 #include <sys/types.h>
 #include <vector>
 
@@ -19,17 +21,7 @@ struct ExecutionResult {
 };
 
 /**
- * @brief Summary of a reaped background child process.
- */
-struct ReapedProcess {
-    pid_t pid = -1;
-    int exitStatus = 0;
-    bool signaled = false;
-    int termSignal = 0;
-};
-
-/**
- * @brief Executes parsed commands, I/O redirections, and multi-stage pipelines.
+ * @brief Executes parsed commands, I/O redirections, built-ins, and pipelines.
  */
 class Executor {
 public:
@@ -39,29 +31,32 @@ public:
     /**
      * @brief Executes a single external SimpleCommand in foreground or background.
      */
-    ExecutionResult executeSingle(const SimpleCommand& cmd, bool background) const;
+    ExecutionResult executeSingle(const SimpleCommand& cmd,
+                                  bool background,
+                                  JobManager* jobManager = nullptr,
+                                  const std::string& rawCommand = "") const;
 
     /**
      * @brief Executes a multi-command Pipeline connected with POSIX pipe().
      */
-    ExecutionResult executePipeline(const Pipeline& pipeline, BuiltinContext& context) const;
+    ExecutionResult executePipeline(const Pipeline& pipeline,
+                                    BuiltinContext& context,
+                                    JobManager& jobManager,
+                                    const std::string& rawCommand = "") const;
 
     /**
-     * @brief Executes a built-in command with optional I/O redirections,
+     * @brief Executes a built-in or process-manager command with optional I/O redirections,
      *        restoring the shell's original file descriptors via RAII.
      */
-    int executeBuiltin(const SimpleCommand& cmd, BuiltinContext& context) const;
+    int executeInShell(const SimpleCommand& cmd,
+                       BuiltinContext& context,
+                       JobManager& jobManager) const;
 
     /**
      * @brief Applies <, >, >>, and 2> redirections to the current process.
      * @return true on success, false if opening or duplicating any fd fails.
      */
     static bool applyRedirections(const SimpleCommand& cmd);
-
-    /**
-     * @brief Reaps any finished child processes without blocking (prevents zombies).
-     */
-    std::vector<ReapedProcess> reapFinishedChildren() const;
 
     /**
      * @brief Returns the last foreground command exit status.
@@ -76,6 +71,10 @@ public:
 private:
     mutable int lastExitStatus_ = 0;
 
+    static bool isShellHandledCommand(const std::string& name);
+    static int runShellHandledCommand(const SimpleCommand& cmd,
+                                      BuiltinContext& context,
+                                      JobManager& jobManager);
     static int waitForChild(pid_t pid, bool reportSigpipe = true);
     static int decodeWaitStatus(int status, bool& outSignaled, int& outSignal);
 };

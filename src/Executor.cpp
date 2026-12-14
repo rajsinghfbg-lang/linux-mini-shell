@@ -1,4 +1,5 @@
 #include "Executor.hpp"
+#include "ProcessManager.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -158,7 +159,31 @@ std::vector<char*> buildArgv(const SimpleCommand& cmd) {
     _exit(err == EACCES ? 126 : 127);
 }
 
+std::string formatCommandSummary(const SimpleCommand& cmd) {
+    std::string summary;
+    for (std::size_t i = 0; i < cmd.args.size(); ++i) {
+        if (i > 0) {
+            summary += ' ';
+        }
+        summary += cmd.args[i];
+    }
+    return summary;
+}
+
 } // namespace
+
+bool Executor::isShellHandledCommand(const std::string& name) {
+    return Builtins::isBuiltin(name) || ProcessManager::isProcessCommand(name);
+}
+
+int Executor::runShellHandledCommand(const SimpleCommand& cmd,
+                                     BuiltinContext& context,
+                                     JobManager& jobManager) {
+    if (Builtins::isBuiltin(cmd.args[0])) {
+        return Builtins::execute(cmd, context);
+    }
+    return ProcessManager::executeCommand(cmd, jobManager);
+}
 
 bool Executor::applyRedirections(const SimpleCommand& cmd) {
     if (!cmd.inputFile.empty()) {
@@ -184,14 +209,17 @@ bool Executor::applyRedirections(const SimpleCommand& cmd) {
     return true;
 }
 
-int Executor::executeBuiltin(const SimpleCommand& cmd, BuiltinContext& context) const {
+int Executor::executeInShell(const SimpleCommand& cmd,
+                             BuiltinContext& context,
+                             JobManager& jobManager) const {
     const bool hasIn = !cmd.inputFile.empty();
     const bool hasOut = !cmd.outputFile.empty();
     const bool hasErr = !cmd.errorFile.empty();
 
     if (!hasIn && !hasOut && !hasErr) {
-        const int status = Builtins::execute(cmd, context);
+        const int status = runShellHandledCommand(cmd, context, jobManager);
         lastExitStatus_ = status;
+        context.lastExitStatus = status;
         return status;
     }
 
@@ -213,12 +241,16 @@ int Executor::executeBuiltin(const SimpleCommand& cmd, BuiltinContext& context) 
         return 1;
     }
 
-    const int status = Builtins::execute(cmd, context);
+    const int status = runShellHandledCommand(cmd, context, jobManager);
     lastExitStatus_ = status;
+    context.lastExitStatus = status;
     return status;
 }
 
-ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool background) const {
+ExecutionResult Executor::executeSingle(const SimpleCommand& cmd,
+                                        bool background,
+                                        JobManager* jobManager,
+                                        const std::string& rawCommand) const {
     ExecutionResult result;
     result.isBackground = background;
 
@@ -251,8 +283,15 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool backgroun
     result.pids.push_back(pid);
 
     if (background) {
-        std::cout << "[bg] Started PID " << pid
-                  << " (PPID " << getpid() << "): " << cmd.args[0] << '\n';
+        if (jobManager != nullptr) {
+            const std::string label =
+                rawCommand.empty() ? formatCommandSummary(cmd) : rawCommand;
+            const int jobId = jobManager->addJob(result.pids, label);
+            std::cout << "[" << jobId << "] " << pid << '\n';
+        } else {
+            std::cout << "[bg] Started PID " << pid
+                      << " (PPID " << getpid() << "): " << cmd.args[0] << '\n';
+        }
         result.exitStatus = 0;
         return result;
     }
@@ -264,7 +303,9 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd, bool backgroun
 }
 
 ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
-                                          BuiltinContext& context) const {
+                                          BuiltinContext& context,
+                                          JobManager& jobManager,
+                                          const std::string& rawCommand) const {
     ExecutionResult result;
     result.isBackground = pipeline.background;
 
@@ -275,7 +316,7 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
 
     if (count == 1) {
         const SimpleCommand& cmd = pipeline.commands[0];
-        if (Builtins::isBuiltin(cmd.args[0])) {
+        if (isShellHandledCommand(cmd.args[0])) {
             if (pipeline.background) {
                 std::cerr << "mini-shell: built-in command '" << cmd.args[0]
                           << "' cannot run in background\n";
@@ -284,10 +325,10 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
                 result.exitStatus = 1;
                 return result;
             }
-            result.exitStatus = executeBuiltin(cmd, context);
+            result.exitStatus = executeInShell(cmd, context, jobManager);
             return result;
         }
-        return executeSingle(cmd, pipeline.background);
+        return executeSingle(cmd, pipeline.background, &jobManager, rawCommand);
     }
 
     std::cout.flush();
@@ -318,8 +359,8 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
             nextWriteFd.reset(pipefd[1]);
         }
 
-        const bool builtin = Builtins::isBuiltin(cmd.args[0]);
-        const std::vector<char*> argv = builtin ? std::vector<char*>{} : buildArgv(cmd);
+        const bool shellHandled = isShellHandledCommand(cmd.args[0]);
+        const std::vector<char*> argv = shellHandled ? std::vector<char*>{} : buildArgv(cmd);
 
         const pid_t pid = fork();
         if (pid < 0) {
@@ -353,13 +394,12 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
                 nextWriteFd.reset();
             }
 
-            // Explicit file redirections (<, >, >>, 2>) override pipe endpoints if provided.
             if (!applyRedirections(cmd)) {
                 _exit(1);
             }
 
-            if (builtin) {
-                const int status = Builtins::execute(cmd, context);
+            if (shellHandled) {
+                const int status = runShellHandledCommand(cmd, context, jobManager);
                 std::cout.flush();
                 std::cerr.flush();
                 _exit(status);
@@ -371,7 +411,6 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
         // --- Parent ---
         childPids.push_back(pid);
 
-        // Close pipe ends no longer needed by the parent so downstream stages receive EOF.
         prevReadFd.reset();
         nextWriteFd.reset();
         prevReadFd = std::move(nextReadFd);
@@ -382,8 +421,10 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
     result.pid = childPids.back();
 
     if (pipeline.background) {
-        std::cout << "[bg] Started pipeline (" << count << " stages, last PID "
-                  << result.pid << ")\n";
+        const std::string label =
+            rawCommand.empty() ? formatCommandSummary(pipeline.commands.front()) : rawCommand;
+        const int jobId = jobManager.addJob(childPids, label);
+        std::cout << "[" << jobId << "] " << result.pid << '\n';
         result.exitStatus = 0;
         return result;
     }
@@ -400,26 +441,6 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
     lastExitStatus_ = finalStatus;
     result.exitStatus = finalStatus;
     return result;
-}
-
-std::vector<ReapedProcess> Executor::reapFinishedChildren() const {
-    std::vector<ReapedProcess> reaped;
-    int rawStatus = 0;
-    pid_t pid = 0;
-
-    while ((pid = waitpid(-1, &rawStatus, WNOHANG)) > 0) {
-        ReapedProcess info;
-        info.pid = pid;
-        info.exitStatus = decodeWaitStatus(rawStatus, info.signaled, info.termSignal);
-        reaped.push_back(info);
-    }
-
-    if (pid < 0 && errno != ECHILD) {
-        std::cerr << "mini-shell: waitpid(WNOHANG) error: "
-                  << std::strerror(errno) << '\n';
-    }
-
-    return reaped;
 }
 
 int Executor::waitForChild(pid_t pid, bool reportSigpipe) {

@@ -67,17 +67,8 @@ void Shell::printPrompt() const {
     std::cout << buildPrompt() << std::flush;
 }
 
-void Shell::checkBackgroundProcesses() const {
-    const auto finished = executor_.reapFinishedChildren();
-    for (const auto& proc : finished) {
-        if (proc.signaled) {
-            std::cout << "[bg] PID " << proc.pid
-                      << " terminated by signal " << proc.termSignal << '\n';
-        } else {
-            std::cout << "[bg] PID " << proc.pid
-                      << " finished (exit status " << proc.exitStatus << ")\n";
-        }
-    }
+void Shell::checkBackgroundProcesses() {
+    jobManager_.reapFinishedJobs(true);
 }
 
 bool Shell::readLine(std::string& outLine) const {
@@ -104,6 +95,7 @@ void Shell::processLine(const std::string& line) {
     // Record every non-empty syntactically valid command in history.
     builtinContext_.history.push_back(line);
 
-    const ExecutionResult res = executor_.executePipeline(parsed.pipeline, builtinContext_);
+    const ExecutionResult res =
+        executor_.executePipeline(parsed.pipeline, builtinContext_, jobManager_, line);
     builtinContext_.lastExitStatus = res.exitStatus;
 }

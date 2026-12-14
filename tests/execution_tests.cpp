@@ -56,28 +56,23 @@ void testInvalidCommand() {
 
 void testBackgroundExecutionAndReaping() {
     Executor exec;
+    JobManager jobMgr;
     const ParseResult parsed = Parser::parse("sleep 0.1 &");
     assert(parsed.success);
     assert(parsed.pipeline.background);
 
-    const ExecutionResult res = exec.executeSingle(parsed.pipeline.commands[0], true);
+    const ExecutionResult res =
+        exec.executeSingle(parsed.pipeline.commands[0], true, &jobMgr, "sleep 0.1 &");
     assert(res.launched);
     assert(res.isBackground);
     assert(res.pid > 0);
+    assert(jobMgr.jobs().size() == 1);
 
-    bool reapedTarget = false;
-    for (int attempt = 0; attempt < 20 && !reapedTarget; ++attempt) {
+    for (int attempt = 0; attempt < 20 && !jobMgr.jobs().empty(); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        const auto reaped = exec.reapFinishedChildren();
-        for (const auto& proc : reaped) {
-            if (proc.pid == res.pid) {
-                assert(!proc.signaled);
-                assert(proc.exitStatus == 0);
-                reapedTarget = true;
-            }
-        }
+        jobMgr.reapFinishedJobs(false);
     }
-    assert(reapedTarget);
+    assert(jobMgr.jobs().empty());
 }
 
 void testBuiltinCdAndPwd() {
@@ -195,9 +190,10 @@ void testRedirections() {
     // 7. Builtin with redirection restores parent stdout cleanly
     {
         BuiltinContext ctx;
+        JobManager jobMgr;
         const ParseResult p = Parser::parse("echo builtin_redirect > " + outFile);
         assert(p.success);
-        assert(exec.executeBuiltin(p.pipeline.commands[0], ctx) == 0);
+        assert(exec.executeInShell(p.pipeline.commands[0], ctx, jobMgr) == 0);
         assert(readWholeFile(outFile) == "builtin_redirect\n");
     }
 
@@ -208,6 +204,7 @@ void testRedirections() {
 void testPipelines() {
     Executor exec;
     BuiltinContext ctx;
+    JobManager jobMgr;
     const std::string inFile = "/tmp/mini_shell_pipe_in.txt";
     const std::string outFile = "/tmp/mini_shell_pipe_out.txt";
     std::remove(inFile.c_str());
@@ -222,7 +219,7 @@ void testPipelines() {
     {
         const ParseResult p = Parser::parse("cat < " + inFile + " | grep cpp > " + outFile);
         assert(p.success);
-        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx, jobMgr);
         assert(res.launched);
         assert(res.pids.size() == 2);
         assert(res.exitStatus == 0);
@@ -233,11 +230,10 @@ void testPipelines() {
     {
         const ParseResult p = Parser::parse("cat " + inFile + " | grep cpp | wc -l > " + outFile);
         assert(p.success);
-        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx, jobMgr);
         assert(res.launched);
         assert(res.pids.size() == 3);
         assert(res.exitStatus == 0);
-        // Trim whitespace around wc -l output
         const std::string result = readWholeFile(outFile);
         assert(result.find('2') != std::string::npos);
     }
@@ -246,18 +242,18 @@ void testPipelines() {
     {
         const ParseResult p = Parser::parse("echo hello | wc -c > " + outFile);
         assert(p.success);
-        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx, jobMgr);
         assert(res.launched);
         assert(res.exitStatus == 0);
         const std::string result = readWholeFile(outFile);
-        assert(result.find('6') != std::string::npos); // "hello\n" = 6 bytes
+        assert(result.find('6') != std::string::npos);
     }
 
     // 4. Last stage determines pipeline exit status
     {
         const ParseResult p = Parser::parse("echo something | grep no_match_xyz_123");
         assert(p.success);
-        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx);
+        const ExecutionResult res = exec.executePipeline(p.pipeline, ctx, jobMgr);
         assert(res.exitStatus == 1);
     }
 

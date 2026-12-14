@@ -170,13 +170,20 @@ int Builtins::handleEcho(const std::vector<std::string>& args) {
 
 int Builtins::handleHelp() {
     std::cout << "Linux Mini Shell v1.0 - Built-in Commands:\n"
-              << "  cd [dir]       Change current working directory (supports ~ and -)\n"
-              << "  pwd            Print current working directory\n"
-              << "  echo [-n] ...  Display text arguments\n"
-              << "  history [N]    Show command history (or 'history clear')\n"
-              << "  clear          Clear the terminal screen\n"
-              << "  help           Show this help message\n"
-              << "  exit [code]    Exit the shell with optional status code\n";
+              << "  cd [dir]          Change current working directory (supports ~ and -)\n"
+              << "  pwd               Print current working directory\n"
+              << "  echo [-n] ...     Display text arguments\n"
+              << "  history [N]       Show command history (or 'history clear')\n"
+              << "  clear             Clear the terminal screen\n"
+              << "  help              Show this help message\n"
+              << "  exit [code]       Exit the shell with optional status code\n"
+              << "\nProcess Manager Commands:\n"
+              << "  proc              Display all active processes from /proc\n"
+              << "  ps [aux]          Display shell session processes (or all with 'aux')\n"
+              << "  jobs              Display active background jobs\n"
+              << "  procinfo <PID>    Display detailed /proc stats for a process\n"
+              << "  kill [-SIG] <PID> Send signal to PID or %jobID (default SIGTERM)\n"
+              << "  wait <PID>        Wait for a background child PID or %jobID\n";
     return 0;
 }
 

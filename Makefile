@@ -7,8 +7,9 @@ TEST_DIR  := tests
 BUILD_DIR := build
 TARGET    := mini_shell
 
-PARSER_TEST_BIN := $(BUILD_DIR)/parser_tests
-EXEC_TEST_BIN   := $(BUILD_DIR)/execution_tests
+PARSER_TEST_BIN  := $(BUILD_DIR)/parser_tests
+EXEC_TEST_BIN    := $(BUILD_DIR)/execution_tests
+PROCESS_TEST_BIN := $(BUILD_DIR)/process_tests
 
 SRCS     := $(wildcard $(SRC_DIR)/*.cpp)
 LIB_SRCS := $(filter-out $(SRC_DIR)/main.cpp,$(SRCS))
@@ -31,12 +32,16 @@ $(PARSER_TEST_BIN): $(TEST_DIR)/parser_tests.cpp $(LIB_OBJS) | $(BUILD_DIR)
 $(EXEC_TEST_BIN): $(TEST_DIR)/execution_tests.cpp $(LIB_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
 
+$(PROCESS_TEST_BIN): $(TEST_DIR)/process_tests.cpp $(LIB_OBJS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-test: $(PARSER_TEST_BIN) $(EXEC_TEST_BIN)
+test: $(PARSER_TEST_BIN) $(EXEC_TEST_BIN) $(PROCESS_TEST_BIN)
 	./$(PARSER_TEST_BIN)
 	./$(EXEC_TEST_BIN)
+	./$(PROCESS_TEST_BIN)
 
 run: $(TARGET)
 	./$(TARGET)

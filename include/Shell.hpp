@@ -3,6 +3,7 @@
 
 #include "Builtins.hpp"
 #include "Executor.hpp"
+#include "JobManager.hpp"
 
 #include <string>
 
@@ -10,7 +11,7 @@
  * @brief Core interactive shell controller.
  *
  * Manages the Read-Eval-Print Loop (REPL), terminal banner, dynamic prompt,
- * command parsing, built-in execution, and child process execution.
+ * command parsing, built-in execution, job tracking, and child process execution.
  */
 class Shell {
 public:
@@ -30,11 +31,12 @@ public:
 private:
     Executor executor_;
     BuiltinContext builtinContext_;
+    JobManager jobManager_;
 
     void printBanner() const;
     void printPrompt() const;
     std::string buildPrompt() const;
-    void checkBackgroundProcesses() const;
+    void checkBackgroundProcesses();
     bool readLine(std::string& outLine) const;
     void processLine(const std::string& line);
 };
