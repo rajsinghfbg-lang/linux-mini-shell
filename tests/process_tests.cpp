@@ -2,6 +2,7 @@
 #include "JobManager.hpp"
 #include "Parser.hpp"
 #include "ProcessManager.hpp"
+#include "SignalHandler.hpp"
 
 #include <cassert>
 #include <csignal>
@@ -102,6 +103,31 @@ void testProcessCommandsFormatting() {
     assert(ProcessManager::executeCommand(jobsCmd.pipeline.commands[0], jobMgr) == 0);
 }
 
+void testSignalHandlersAndFlags() {
+    SignalHandler::resetFlags();
+    SignalHandler::installShellHandlers();
+
+    assert(!SignalHandler::consumeSigint());
+    assert(!SignalHandler::consumeSigchld());
+    assert(!SignalHandler::sigtermReceived());
+
+    // Self-send SIGINT; shell handler must record flag without terminating process.
+    assert(raise(SIGINT) == 0);
+    assert(SignalHandler::consumeSigint());
+    assert(!SignalHandler::consumeSigint());
+
+    // Self-send SIGCHLD; handler must record flag safely.
+    assert(raise(SIGCHLD) == 0);
+    assert(SignalHandler::consumeSigchld());
+
+    // Self-send SIGTERM; handler must record flag without immediate termination.
+    assert(raise(SIGTERM) == 0);
+    assert(SignalHandler::sigtermReceived());
+
+    SignalHandler::resetFlags();
+    SignalHandler::resetForChild();
+}
+
 } // namespace
 
 int main() {
@@ -111,7 +137,8 @@ int main() {
     testBackgroundJobWaitAndKill();
     testWaitInvalidPid();
     testProcessCommandsFormatting();
+    testSignalHandlersAndFlags();
 
-    std::cout << "All process manager and job tests passed!\n";
+    std::cout << "All process manager, job, and signal tests passed!\n";
     return 0;
 }

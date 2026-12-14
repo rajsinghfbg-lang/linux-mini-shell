@@ -1,6 +1,9 @@
 #include "Shell.hpp"
 #include "Parser.hpp"
+#include "SignalHandler.hpp"
 
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <unistd.h>
@@ -13,14 +16,26 @@ Shell::Shell() {
 }
 
 int Shell::run() {
+    SignalHandler::installShellHandlers();
     printBanner();
 
     std::string rawLine;
     while (!builtinContext_.shouldExit) {
+        if (SignalHandler::sigtermReceived()) {
+            std::cout << "\nReceived SIGTERM. Shutting down mini-shell...\n";
+            builtinContext_.lastExitStatus = 128 + SIGTERM;
+            break;
+        }
+
         checkBackgroundProcesses();
         printPrompt();
 
         if (!readLine(rawLine)) {
+            if (SignalHandler::sigtermReceived()) {
+                std::cout << "\nReceived SIGTERM. Shutting down mini-shell...\n";
+                builtinContext_.lastExitStatus = 128 + SIGTERM;
+                break;
+            }
             // End-of-file (Ctrl+D) reached; move to a clean new line before exiting.
             std::cout << '\n';
             break;
@@ -68,12 +83,26 @@ void Shell::printPrompt() const {
 }
 
 void Shell::checkBackgroundProcesses() {
+    SignalHandler::consumeSigchld();
     jobManager_.reapFinishedJobs(true);
 }
 
 bool Shell::readLine(std::string& outLine) const {
+    SignalHandler::clearSigint();
     if (!std::getline(std::cin, outLine)) {
+        if (SignalHandler::consumeSigint()) {
+            // Reset C/C++ stream error flags caused by EINTR on Ctrl+C and re-prompt.
+            std::cin.clear();
+            std::clearerr(stdin);
+            outLine.clear();
+            std::cout << '\n';
+            return true;
+        }
         return false;
+    }
+    if (SignalHandler::consumeSigint()) {
+        outLine.clear();
+        std::cout << '\n';
     }
     return true;
 }
@@ -98,4 +127,8 @@ void Shell::processLine(const std::string& line) {
     const ExecutionResult res =
         executor_.executePipeline(parsed.pipeline, builtinContext_, jobManager_, line);
     builtinContext_.lastExitStatus = res.exitStatus;
+
+    // Discard any SIGINT flag that arrived while a foreground child was running
+    // (the child already handled it; print a clean newline if signaled).
+    SignalHandler::consumeSigint();
 }

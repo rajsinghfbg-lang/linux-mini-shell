@@ -1,5 +1,6 @@
 #include "Executor.hpp"
 #include "ProcessManager.hpp"
+#include "SignalHandler.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -272,10 +273,19 @@ ExecutionResult Executor::executeSingle(const SimpleCommand& cmd,
     }
 
     if (pid == 0) {
+        SignalHandler::resetForChild();
+        if (background) {
+            // Isolate background jobs in their own process group so Ctrl+C does not kill them.
+            setpgid(0, 0);
+        }
         if (!applyRedirections(cmd)) {
             _exit(1);
         }
         execCommandOrExit(cmd, argv);
+    }
+
+    if (background) {
+        setpgid(pid, pid);
     }
 
     result.launched = true;
@@ -337,6 +347,7 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
     UniqueFd prevReadFd;
     std::vector<pid_t> childPids;
     childPids.reserve(count);
+    pid_t bgPgid = 0;
 
     for (std::size_t i = 0; i < count; ++i) {
         const SimpleCommand& cmd = pipeline.commands[i];
@@ -379,6 +390,11 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
 
         if (pid == 0) {
             // --- Child stage i ---
+            SignalHandler::resetForChild();
+            if (pipeline.background) {
+                setpgid(0, bgPgid);
+            }
+
             if (prevReadFd.valid()) {
                 if (!dupFdToTarget(prevReadFd.get(), STDIN_FILENO, "pipe stdin")) {
                     _exit(1);
@@ -409,6 +425,12 @@ ExecutionResult Executor::executePipeline(const Pipeline& pipeline,
         }
 
         // --- Parent ---
+        if (pipeline.background) {
+            if (bgPgid == 0) {
+                bgPgid = pid;
+            }
+            setpgid(pid, bgPgid);
+        }
         childPids.push_back(pid);
 
         prevReadFd.reset();
