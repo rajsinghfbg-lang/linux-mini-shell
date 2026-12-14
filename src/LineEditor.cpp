@@ -42,7 +42,7 @@ public:
             raw.c_lflag &= static_cast<tcflag_t>(~(ECHO | ICANON));
             raw.c_cc[VMIN] = 1;
             raw.c_cc[VTIME] = 0;
-            if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == 0) {
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
                 active_ = true;
             }
         }
@@ -50,7 +50,7 @@ public:
 
     ~ScopedRawTerminal() {
         if (active_) {
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_);
+            tcsetattr(STDIN_FILENO, TCSANOW, &orig_);
         }
     }
 
